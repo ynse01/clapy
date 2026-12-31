@@ -1,86 +1,115 @@
+#include <math.h>
+
+#include <spa/param/audio/format-utils.h>
+
 #include <pipewire/pipewire.h>
 
-/* [roundtrip] */
-struct reoundtrip_data {
-        int pending;
+#define M_PI_M2 ( M_PI + M_PI )
+
+#define DEFAULT_RATE            44100
+#define DEFAULT_CHANNELS        2
+#define DEFAULT_VOLUME          0.7
+
+struct data {
         struct pw_main_loop *loop;
+        struct pw_stream *stream;
+        double accumulator;
 };
 
-static void on_core_done(void *data, uint32_t id, int seq)
+/* [on_process] */
+static void on_process(void *userdata)
 {
-        struct reoundtrip_data *d = (struct reoundtrip_data *)data;
-        if (id == PW_ID_CORE && seq == d->pending)
-        {
-                pw_main_loop_quit(d->loop);        
+        struct data *data = reinterpret_cast<struct data *>(userdata);
+        struct pw_buffer *b;
+        struct spa_buffer *buf;
+        int i, c, n_frames, stride;
+        int16_t *dst, val;
+
+        if ((b = pw_stream_dequeue_buffer(data->stream)) == NULL) {
+                pw_log_warn("out of buffers: %m");
+                return;
         }
-}
 
-static void roundtrip(struct pw_core *core, struct pw_main_loop *loop)
-{
-        static const struct pw_core_events core_events = {
-                PW_VERSION_CORE_EVENTS,
-                .done = on_core_done,
-        };
+        buf = b->buffer;
+        if ((dst = reinterpret_cast<int16_t *>(buf->datas[0].data)) == NULL)
+                return;
 
-        struct reoundtrip_data data = { 0, loop };
-        struct spa_hook core_listener;
-        int err;
+        stride = sizeof(int16_t) * DEFAULT_CHANNELS;
+        n_frames = buf->datas[0].maxsize / stride;
+        if (b->requested)
+                n_frames = SPA_MIN(b->requested, n_frames);
 
-        pw_core_add_listener(core, &core_listener, &core_events, &data);
-        data.pending = pw_core_sync(core, PW_ID_CORE,  0);
+        for (i = 0; i < n_frames; i++) {
+                data->accumulator += M_PI_M2 * 440 / DEFAULT_RATE;
+                if (data->accumulator >= M_PI_M2)
+                        data->accumulator -= M_PI_M2;
 
-        if ((err = pw_main_loop_run(loop)) < 0)
-        {
-                fprintf(stderr, "main_loop error: %d!\n", err);
+                /* sin() gives a value between -1.0 and 1.0, we first apply
+                 * the volume and then scale with 32767.0 to get a 16 bits value
+                 * between [-32767 32767].
+                 * Another common method to convert a double to
+                 * 16 bits is to multiple by 32768.0 and then clamp to
+                 * [-32768 32767] to get the full 16 bits range. */
+                val = sin(data->accumulator) * DEFAULT_VOLUME * 32767.0;
+                for (c = 0; c < DEFAULT_CHANNELS; c++)
+                        *dst++ = val;
         }
-        spa_hook_remove(&core_listener);
-}
-/* [roundtrip] */
 
-static void registry_event_global(void *data, uint32_t id,
-                uint32_t permissions, const char *type, uint32_t version,
-                const struct spa_dict *props)
-{
-        printf("object: id:%u type:%s/%d\n", id, type, version);
-}
+        buf->datas[0].chunk->offset = 0;
+        buf->datas[0].chunk->stride = stride;
+        buf->datas[0].chunk->size = n_frames * stride;
 
-static const struct pw_registry_events registry_events = {
-        PW_VERSION_REGISTRY_EVENTS,
-        .global = registry_event_global,
+        pw_stream_queue_buffer(data->stream, b);
+}
+/* [on_process] */
+
+static const struct pw_stream_events stream_events = {
+        PW_VERSION_STREAM_EVENTS,
+        .process = on_process,
 };
 
 int main(int argc, char *argv[])
 {
-        struct pw_main_loop *loop;
-        struct pw_context *context;
-        struct pw_core *core;
-        struct pw_registry *registry;
-        struct spa_hook registry_listener;
+        struct data data = { 0, };
+        const struct spa_pod *params[1];
+        uint8_t buffer[1024];
+        struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
 
         pw_init(&argc, &argv);
 
-        loop = pw_main_loop_new(NULL /* properties */);
-        context = pw_context_new(pw_main_loop_get_loop(loop),
-                        NULL /* properties */,
-                        0 /* user_data size */);
+        data.loop = pw_main_loop_new(NULL);
 
-        core = pw_context_connect(context,
-                        NULL /* properties */,
-                        0 /* user_data size */);
+        data.stream = pw_stream_new_simple(
+                        pw_main_loop_get_loop(data.loop),
+                        "audio-src",
+                        pw_properties_new(
+                                PW_KEY_MEDIA_TYPE, "Audio",
+                                PW_KEY_MEDIA_CATEGORY, "Playback",
+                                PW_KEY_MEDIA_ROLE, "Music",
+                                NULL),
+                        &stream_events,
+                        &data);
 
-        registry = pw_core_get_registry(core, PW_VERSION_REGISTRY,
-                        0 /* user_data size */);
+        struct spa_audio_info_raw audio_info = SPA_AUDIO_INFO_RAW_INIT(
+                                .format = SPA_AUDIO_FORMAT_S16,
+                                .rate = DEFAULT_RATE,
+                                .channels = DEFAULT_CHANNELS);
+        params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat,
+                        &audio_info);
 
-        spa_zero(registry_listener);
-        pw_registry_add_listener(registry, &registry_listener,
-                                       &registry_events, NULL);
+        pw_stream_connect(data.stream,
+                          PW_DIRECTION_OUTPUT,
+                          PW_ID_ANY,
+                          static_cast<pw_stream_flags>(
+                                PW_STREAM_FLAG_AUTOCONNECT |
+                                PW_STREAM_FLAG_MAP_BUFFERS |
+                                PW_STREAM_FLAG_RT_PROCESS),
+                          params, 1);
 
-        roundtrip(core, loop);
+        pw_main_loop_run(data.loop);
 
-        pw_proxy_destroy((struct pw_proxy*)registry);
-        pw_core_disconnect(core);
-        pw_context_destroy(context);
-        pw_main_loop_destroy(loop);
+        pw_stream_destroy(data.stream);
+        pw_main_loop_destroy(data.loop);
 
         return 0;
 }
