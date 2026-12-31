@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(clipy LANGUAGES CXX)
+project(clapy LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,5 +14,5 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 
-add_executable(clipy ${SOURCES})
-target_link_libraries(clipy PRIVATE PkgConfig::PIPEWIRE)
+add_executable(clapy ${SOURCES})
+target_link_libraries(clapy PRIVATE PkgConfig::PIPEWIRE)
